@@ -1,8 +1,9 @@
 // Ember Clash — canvas drawing: the dusk arena, the two fighters drawn from
 // code (no image assets), projectiles, hit sparks and particles. Everything is
 // drawn in arena coordinates (960x540); main.js scales the context to the canvas.
-import { ARENA, FIGHTER_WIDTH, FIGHTER_HEIGHT } from './config.js';
+import { ARENA, FIGHTER_WIDTH, FIGHTER_HEIGHT, STAGES } from './config.js';
 import { moveIsActive } from './moves.js';
+import { bodyBox, attackBox } from './collision.js';
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -14,28 +15,29 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-/** The dusk arena: ember sky, twin moons, mountain silhouettes, stone floor, torches. */
+/** The current stage: palette and decorations come from config's STAGES table. */
 export function drawStage(ctx, world) {
+  const st = world.stage || STAGES[0];
   const sky = ctx.createLinearGradient(0, 0, 0, ARENA.height);
-  sky.addColorStop(0, '#1b1035');
-  sky.addColorStop(0.55, '#4a1e4d');
-  sky.addColorStop(0.8, '#8a2f3c');
-  sky.addColorStop(1, '#2a1420');
+  sky.addColorStop(0, st.sky[0]);
+  sky.addColorStop(0.55, st.sky[1]);
+  sky.addColorStop(0.8, st.sky[2]);
+  sky.addColorStop(1, st.sky[3]);
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, ARENA.width, ARENA.height);
 
   // Twin moons, tucked above the HUD.
-  ctx.fillStyle = '#ffd9a0';
+  ctx.fillStyle = st.moonA;
   ctx.beginPath();
   ctx.arc(150, 62, 30, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#b8f3ff';
+  ctx.fillStyle = st.moonB;
   ctx.beginPath();
   ctx.arc(820, 48, 17, 0, Math.PI * 2);
   ctx.fill();
 
   // Mountain silhouettes, kept low so the fighters stay the subject.
-  ctx.fillStyle = '#2e1d44';
+  ctx.fillStyle = st.ridge;
   ctx.beginPath();
   ctx.moveTo(0, 380);
   ctx.lineTo(140, 280);
@@ -51,11 +53,11 @@ export function drawStage(ctx, world) {
 
   // Arena floor: stone slabs with a glowing centre line.
   const floorGrad = ctx.createLinearGradient(0, ARENA.floor, 0, ARENA.height);
-  floorGrad.addColorStop(0, '#3d2b4d');
-  floorGrad.addColorStop(1, '#1c1226');
+  floorGrad.addColorStop(0, st.floorA);
+  floorGrad.addColorStop(1, st.floorB);
   ctx.fillStyle = floorGrad;
   ctx.fillRect(0, ARENA.floor, ARENA.width, ARENA.height - ARENA.floor);
-  ctx.strokeStyle = 'rgba(255, 179, 71, 0.35)';
+  ctx.strokeStyle = st.accent;
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(0, ARENA.floor);
@@ -70,9 +72,63 @@ export function drawStage(ctx, world) {
     ctx.stroke();
   }
 
-  // Braziers at both ends, flames flickering with world time.
-  drawTorch(ctx, 70, ARENA.floor, world.time);
-  drawTorch(ctx, ARENA.width - 70, ARENA.floor, world.time + 1.3);
+  // Stage dressing at both ends.
+  if (st.deco === 'torches' || st.deco === 'braziers') {
+    drawTorch(ctx, 70, ARENA.floor, world.time);
+    drawTorch(ctx, ARENA.width - 70, ARENA.floor, world.time + 1.3);
+  } else if (st.deco === 'lanterns') {
+    drawLantern(ctx, 90, 120, world.time);
+    drawLantern(ctx, ARENA.width - 90, 100, world.time + 2.1);
+  } else if (st.deco === 'crystals') {
+    drawCrystal(ctx, 66, ARENA.floor, 64, st.moonB);
+    drawCrystal(ctx, ARENA.width - 66, ARENA.floor, 84, st.moonA);
+  } else if (st.deco === 'banners') {
+    drawBanner(ctx, 84, 96, '#e2483a');
+    drawBanner(ctx, ARENA.width - 84, 96, '#2fb7c9');
+  }
+}
+
+function drawLantern(ctx, x, y, t) {
+  const sway = Math.sin(t * 1.4 + x) * 4;
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x, 0);
+  ctx.lineTo(x + sway, y);
+  ctx.stroke();
+  const glow = ctx.createRadialGradient(x + sway, y + 16, 2, x + sway, y + 16, 34);
+  glow.addColorStop(0, 'rgba(160, 240, 255, 0.9)');
+  glow.addColorStop(1, 'rgba(160, 240, 255, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(x + sway, y + 16, 34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#dff8ff';
+  ctx.fillRect(x + sway - 9, y + 2, 18, 28);
+}
+
+function drawCrystal(ctx, x, floorY, h, color) {
+  ctx.fillStyle = color;
+  ctx.globalAlpha = 0.75;
+  ctx.beginPath();
+  ctx.moveTo(x - 18, floorY);
+  ctx.lineTo(x - 4, floorY - h);
+  ctx.lineTo(x + 8, floorY - h * 0.6);
+  ctx.lineTo(x + 18, floorY);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawBanner(ctx, x, y, color) {
+  ctx.fillStyle = '#241a2e';
+  ctx.fillRect(x - 3, 0, 6, y);
+  ctx.fillStyle = color;
+  ctx.fillRect(x - 22, y, 44, 74);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.beginPath();
+  ctx.arc(x, y + 30, 10, 0, Math.PI * 2);
+  ctx.fill();
 }
 
 function drawTorch(ctx, x, floorY, t) {
@@ -131,11 +187,13 @@ export function drawFighter(ctx, f) {
   // Legs.
   ctx.fillStyle = dark;
   const legSwing = f.state === 'walk' ? Math.sin(f.walkCycle * 0.35) * 14 : 0;
-  if (f.state === 'attack' && f.move && f.move.id === 'heavy' && moveIsActive(f.move, f.moveFrame)) {
-    // Heavy kick: leg extended forward.
+  const legMove = f.state === 'attack' && f.move
+    && (f.move.id === 'heavy' || f.move.id === 'airheavy' || f.move.id === 'sweep') && moveIsActive(f.move, f.moveFrame);
+  if (legMove) {
+    // Heavy kick / air heavy / sweep: leg extended forward (low for a sweep).
     ctx.save();
     ctx.translate(0, hipY);
-    ctx.rotate(dir * -1.25);
+    ctx.rotate(dir * (f.move.id === 'sweep' ? -0.55 : -1.25));
     roundRect(ctx, -6, -8, 14, 62, 6);
     ctx.fill();
     ctx.fillStyle = trim;
@@ -155,24 +213,64 @@ export function drawFighter(ctx, f) {
   ctx.fillStyle = trim;
   ctx.fillRect(-24, headY + 46, 48, 6);
 
-  // Head with crest (Pyra's flame crest, Volt's lightning fin).
+  // Head with the fighter's crest: flame, fin, wave, mohawk, horns, hood, spikes or halo.
   ctx.fillStyle = body;
   ctx.beginPath();
   ctx.arc(0, headY + bob, 17, 0, Math.PI * 2);
   ctx.fill();
   ctx.fillStyle = trim;
-  if (d.id === 'pyra') {
+  const hy = headY + bob;
+  if (d.crest === 'fin') {
     ctx.beginPath();
-    ctx.moveTo(-12, headY - 12 + bob);
-    ctx.lineTo(0, headY - 30 + bob);
-    ctx.lineTo(12, headY - 12 + bob);
+    ctx.moveTo(-4, hy - 14);
+    ctx.lineTo(10, hy - 30);
+    ctx.lineTo(2, hy - 12);
     ctx.closePath();
     ctx.fill();
-  } else {
+  } else if (d.crest === 'wave') {
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = trim;
     ctx.beginPath();
-    ctx.moveTo(-4, headY - 14 + bob);
-    ctx.lineTo(10, headY - 30 + bob);
-    ctx.lineTo(2, headY - 12 + bob);
+    ctx.arc(0, hy - 16, 9, Math.PI * 0.9, Math.PI * 2.15);
+    ctx.stroke();
+  } else if (d.crest === 'mohawk') {
+    ctx.fillRect(-3, hy - 32, 6, 20);
+  } else if (d.crest === 'horn') {
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(s * 8 - 4, hy - 12);
+      ctx.lineTo(s * 20, hy - 28);
+      ctx.lineTo(s * 14, hy - 8);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (d.crest === 'hood') {
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = dark;
+    ctx.beginPath();
+    ctx.arc(0, hy + 2, 21, Math.PI * 1.05, Math.PI * 1.95);
+    ctx.stroke();
+  } else if (d.crest === 'spike') {
+    for (const dx of [-11, 0, 11]) {
+      ctx.beginPath();
+      ctx.moveTo(dx - 5, hy - 12);
+      ctx.lineTo(dx, hy - 28);
+      ctx.lineTo(dx + 5, hy - 12);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (d.crest === 'halo') {
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = trim;
+    ctx.beginPath();
+    ctx.ellipse(0, hy - 26, 13, 4.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    // flame (Pyra) and any default: a three-point flame crest.
+    ctx.beginPath();
+    ctx.moveTo(-12, hy - 12);
+    ctx.lineTo(0, hy - 30);
+    ctx.lineTo(12, hy - 12);
     ctx.closePath();
     ctx.fill();
   }
@@ -203,10 +301,11 @@ export function drawFighter(ctx, f) {
     ctx.arc(dir * 30, headY + 44, 22, -1.2, 1.2);
     ctx.stroke();
   } else if (f.state === 'attack' && f.move) {
-    if (f.move.id === 'jab' && moveIsActive(f.move, f.moveFrame)) {
-      // Jab: fist punched straight forward.
+    if ((f.move.id === 'jab' || f.move.id === 'airjab' || f.move.id === 'lowjab') && moveIsActive(f.move, f.moveFrame)) {
+      // Jab family: fist punched straight forward (low for the low jab).
+      const drop = f.move.id === 'lowjab' ? 26 : 0;
       ctx.save();
-      ctx.translate(dir * 20, headY + 36);
+      ctx.translate(dir * 20, headY + 36 + drop);
       roundRect(ctx, 0, -6, 46, 12, 6);
       ctx.fill();
       ctx.fillStyle = trim;
@@ -214,7 +313,7 @@ export function drawFighter(ctx, f) {
       ctx.arc(dir * 48, 0, 9, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
-    } else if (f.move.id === 'special') {
+    } else if (f.move.id === 'special' || f.move.id === 'super') {
       // Special: both arms thrust forward, glow at the palms.
       ctx.save();
       ctx.translate(dir * 18, headY + 38);
@@ -258,21 +357,45 @@ export function drawFighter(ctx, f) {
   ctx.fill();
 }
 
-/** Fireballs and dash trails. */
+/** Projectiles, drawn at their own size: a candle for a jab-shot, a sun for a wave. */
 export function drawProjectiles(ctx, world) {
   for (const proj of world.projectiles) {
-    const glow = ctx.createRadialGradient(proj.x, proj.y, 2, proj.x, proj.y, 30);
+    const s = proj.size || 1;
+    const glow = ctx.createRadialGradient(proj.x, proj.y, 2, proj.x, proj.y, 30 * s);
     glow.addColorStop(0, 'rgba(255, 240, 180, 0.95)');
     glow.addColorStop(0.4, proj.color);
     glow.addColorStop(1, 'rgba(255, 122, 60, 0)');
     ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(proj.x, proj.y, 30, 0, Math.PI * 2);
+    ctx.arc(proj.x, proj.y, 30 * s, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = '#fff3c4';
     ctx.beginPath();
-    ctx.ellipse(proj.x, proj.y, 16, 9, 0, 0, Math.PI * 2);
+    ctx.ellipse(proj.x, proj.y, 16 * s, 9 * s, 0, 0, Math.PI * 2);
     ctx.fill();
+  }
+}
+
+/** Training-room overlay: body boxes in white, live attack boxes in red, projectiles in yellow. */
+export function drawHitboxes(ctx, world) {
+  const box = (b, style) => {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+  };
+  for (const f of [world.p1, world.p2]) {
+    box(bodyBox(f), 'rgba(255,255,255,0.8)');
+    if (f.state === 'attack' && f.move && moveIsActive(f.move, f.moveFrame)) {
+      const sp = f.def.special;
+      let range = f.move.range;
+      if ((f.move.id === 'special' || f.move.id === 'super') && sp.kind === 'uppercut') range = sp.meleeRange;
+      if ((f.move.id === 'special' || f.move.id === 'super') && sp.kind === 'dashslash') range = sp.dashRange;
+      if (range > 0) box(attackBox(f, range), 'rgba(255, 70, 70, 0.9)');
+    }
+  }
+  for (const p of world.projectiles) {
+    const s = p.size || 1;
+    box([p.x - 17 * s, p.y - 11 * s, p.x + 17 * s, p.y + 11 * s], 'rgba(255, 220, 90, 0.9)');
   }
 }
 

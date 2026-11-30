@@ -1,26 +1,34 @@
-// Ember Clash — the match rules: the state machine (title -> fight -> round end
-// -> match end), fighter movement, attacks, hit-stop, projectiles, meter, the
-// 60-second round timer and best-of-3 rounds. One fixed 1/60s step per call.
+// Ember Clash Arena — the match rules: the state machine (title/select ->
+// fight -> round end -> match end), fighter movement, the eight-move kit,
+// hit-stop, projectiles, meter, combos, the 60-second round timer, best-of-3
+// rounds, five rotating stages, and the three modes: two-player versus, the
+// 8-rung arcade ladder against the AI, and a no-K.O. training room.
 import {
   ARENA, STEP, ROUND_SECONDS, ROUNDS_TO_WIN, MAX_HP, MAX_METER, GRAVITY,
-  WALK_SPEED, JUMP_SPEED, FIGHTER_WIDTH, SCREEN_TITLE, SCREEN_PLAY,
-  SCREEN_ROUND_END, SCREEN_MATCH_END,
+  WALK_SPEED, JUMP_SPEED, SCREEN_TITLE, SCREEN_PLAY, SCREEN_ROUND_END,
+  SCREEN_MATCH_END, MODE_VERSUS, MODE_LADDER, MODE_TRAINING, STAGES,
 } from './config.js';
-import { FIGHTER_DEFS, createFighter, resetFighter } from './fighters.js';
-import { MOVES, PROJECTILE, DASH_SLASH, moveTotalFrames, moveIsActive } from './moves.js';
+import { FIGHTER_DEFS, ROSTER, createFighter, resetFighter } from './fighters.js';
+import { MOVES, moveTotalFrames, moveIsActive } from './moves.js';
 import { meleeHits, projectileHits, resolvePositions } from './collision.js';
-import { mulberry32, randomRange } from './random.js';
+import { createAi, LADDER_SIZE } from './ai.js';
+import { mulberry32 } from './random.js';
 
 const ROUND_INTRO_SECONDS = 1.6;
 const ROUND_END_SECONDS = 2.6;
 const MATCH_END_SECONDS = 4.0;
 
-/** A fresh match: both fighters in their corners, title screen up. */
+/** A fresh world on the select screen: Pyra vs Volt until the players choose. */
 export function createWorld(seed = 20261129) {
   return {
     screen: SCREEN_TITLE,
+    mode: MODE_VERSUS,
+    sel1: 0,
+    sel2: 1,
     p1: createFighter(FIGHTER_DEFS.pyra, 300, 1),
     p2: createFighter(FIGHTER_DEFS.volt, 660, -1),
+    stageIndex: 0,
+    stage: STAGES[0],
     timer: ROUND_SECONDS,
     round: 1,
     hitstop: 0,
@@ -34,13 +42,53 @@ export function createWorld(seed = 20261129) {
     time: 0,
     matchWinner: null,
     roundWinner: null,
+    ladderRung: 0,
+    ladderOrder: [],
+    ladderChampion: false,
+    ai: null,
+    combo: { count: 0, t: 0, by: null },
   };
 }
 
-/** Start a fresh match from the title screen. */
+function shadowDef(def) {
+  return {
+    ...def, id: 'shadow', name: `SHADOW ${def.name}`, title: 'The Final Rung',
+    body: '#33333f', dark: '#12121a', trim: '#e8e8f2', glow: '#ffffff',
+    powerMul: def.powerMul * 1.15, speedMul: def.speedMul * 1.05,
+  };
+}
+
+function buildLadderOrder(world, playerId) {
+  const others = ROSTER.filter((id) => id !== playerId).map((id) => FIGHTER_DEFS[id]);
+  return [...others, shadowDef(FIGHTER_DEFS[playerId])];
+}
+
+/** Start a fresh match from the select screen, with the chosen fighters/mode. */
 export function startMatch(world, audio) {
+  const d1 = FIGHTER_DEFS[ROSTER[world.sel1]];
+  world.p1 = createFighter(d1, 300, 1);
+  world.ladderChampion = false;
+  if (world.mode === MODE_LADDER) {
+    world.ladderRung = 0;
+    world.ladderOrder = buildLadderOrder(world, d1.id);
+    world.p2 = createFighter(world.ladderOrder[0], 660, -1);
+    world.ai = createAi(0);
+  } else {
+    world.p2 = createFighter(FIGHTER_DEFS[ROSTER[world.sel2]], 660, -1);
+    world.ai = null;
+  }
+  world.round = 1;
+  world.matchWinner = null;
+  startRound(world);
+  if (audio) audio.bell();
+}
+
+/** Advance the ladder: same player fighter, next rung's opponent, fresh rounds. */
+function nextLadderRung(world, audio) {
+  world.ladderRung += 1;
+  world.p2 = createFighter(world.ladderOrder[world.ladderRung], 660, -1);
+  world.ai = createAi(world.ladderRung);
   world.p1.roundsWon = 0;
-  world.p2.roundsWon = 0;
   world.round = 1;
   world.matchWinner = null;
   startRound(world);
@@ -50,14 +98,21 @@ export function startMatch(world, audio) {
 function startRound(world) {
   resetFighter(world.p1, 300, 1);
   resetFighter(world.p2, 660, -1);
+  world.stageIndex = (world.ladderRung + world.round - 1) % STAGES.length;
+  world.stage = STAGES[world.stageIndex];
   world.timer = ROUND_SECONDS;
   world.projectiles = [];
   world.particles = [];
   world.hitstop = 0;
+  world.combo = { count: 0, t: 0, by: null };
   world.screen = SCREEN_PLAY;
   world.introT = ROUND_INTRO_SECONDS;
   world.banner = `ROUND ${world.round}`;
-  world.bannerSub = 'First to 2 rounds takes the match';
+  world.bannerSub = world.mode === MODE_LADDER
+    ? `Ladder rung ${world.ladderRung + 1} of ${LADDER_SIZE} · ${world.stage.name}`
+    : world.mode === MODE_TRAINING
+      ? `Training on ${world.stage.name} · hitboxes on · no K.O.`
+      : `First to ${ROUNDS_TO_WIN} rounds · ${world.stage.name}`;
   world.roundWinner = null;
 }
 
@@ -77,7 +132,7 @@ function burst(world, x, y, color, count, speed) {
   }
 }
 
-function applyHit(world, attacker, defender, damage, hitstop, push, blockstun, hitstun, audio, sparkColor) {
+function applyHit(world, attacker, defender, damage, hitstop, push, blockstun, hitstun, audio, sparkColor, launch = 0) {
   const blocked = defender.blocking && defender.onGround && defender.state !== 'attack'
     && Math.sign(defender.facing) === Math.sign(attacker.x - defender.x);
   const cx = defender.x - defender.facing * 30;
@@ -89,8 +144,11 @@ function applyHit(world, attacker, defender, damage, hitstop, push, blockstun, h
     defender.x += Math.sign(defender.x - attacker.x) * push * 0.25;
     burst(world, cx, cy, '#9fd8ff', 8, 260);
     if (audio) audio.block();
+    world.combo = { count: 0, t: 0, by: null };
   } else {
-    defender.hp = Math.max(0, defender.hp - damage);
+    defender.hp = world.mode === MODE_TRAINING
+      ? Math.max(1, defender.hp - damage)
+      : Math.max(0, defender.hp - damage);
     defender.state = 'hitstun';
     defender.stateFrame = hitstun;
     defender.flash = 8;
@@ -98,6 +156,13 @@ function applyHit(world, attacker, defender, damage, hitstop, push, blockstun, h
     attacker.x -= Math.sign(defender.x - attacker.x) * push * 0.1;
     attacker.meter = Math.min(MAX_METER, attacker.meter + 9);
     defender.meter = Math.min(MAX_METER, defender.meter + 4);
+    if (launch > 0 && defender.hp > 0) {
+      defender.vy = -launch;
+      defender.onGround = false;
+    }
+    if (world.combo.by === attacker && world.combo.t > 0) world.combo.count += 1;
+    else world.combo = { count: 1, t: 55, by: attacker };
+    world.combo.t = 55;
     burst(world, cx, cy, sparkColor, 16, 420);
     world.hitstop = hitstop;
     if (audio) audio.hit(damage <= 6);
@@ -106,7 +171,7 @@ function applyHit(world, attacker, defender, damage, hitstop, push, blockstun, h
 }
 
 function endRound(world, winner, reason, audio) {
-  if (world.screen !== SCREEN_PLAY) return;
+  if (world.screen !== SCREEN_PLAY || world.mode === MODE_TRAINING) return;
   world.screen = SCREEN_ROUND_END;
   world.roundWinner = winner;
   world.endT = ROUND_END_SECONDS;
@@ -118,32 +183,69 @@ function endRound(world, winner, reason, audio) {
     world.matchWinner = winner;
     world.endT = MATCH_END_SECONDS;
     world.banner = 'K.O.!';
-    world.bannerSub = `${winner.def.name} WINS THE MATCH`;
+    world.bannerSub = world.mode === MODE_LADDER && winner === world.p1
+      ? world.ladderRung + 1 >= LADDER_SIZE ? 'LADDER CLEARED — CHAMPION!' : `Rung ${world.ladderRung + 1} cleared`
+      : `${winner.def.name} WINS THE MATCH`;
   }
 }
 
+/**
+ * Begin a move with the fighter's stats baked in: damage scales with powerMul
+ * (and x1.7 for a super), reach with reachMul. A super is the fighter's special
+ * at full meter — same kind, bigger numbers, its own name on the dossier.
+ */
 function startAttack(f, moveId) {
-  const move = MOVES[moveId];
-  if (moveId === 'special' && f.meter < move.meterCost) return false;
-  if (moveId === 'special') f.meter -= move.meterCost;
+  const isSuper = moveId === 'super';
+  const base = MOVES[isSuper ? 'special' : moveId];
+  const cost = isSuper ? 100 : base.meterCost || 0;
+  if (cost > 0 && f.meter < cost) return false;
+  if (cost > 0) f.meter -= cost;
+  const k = (f.def.powerMul || 1) * (isSuper ? 1.7 : 1);
+  f.move = {
+    ...base,
+    id: moveId,
+    damage: Math.max(1, Math.round(base.damage * k)),
+    range: Math.round(base.range * (f.def.reachMul || 1)),
+    powerK: k,
+    shotsFired: 0,
+  };
   f.state = 'attack';
-  f.move = move;
   f.moveFrame = 0;
   f.moveHasHit = false;
   return true;
+}
+
+function spawnProjectile(world, f, audio) {
+  const sp = f.def.special;
+  const dmg = Math.max(1, Math.round(sp.projDamage * (f.move ? f.move.powerK : 1)));
+  world.projectiles.push({
+    x: f.x + f.facing * 44,
+    y: ARENA.floor + f.y - 92,
+    vx: f.facing * sp.projSpeed,
+    owner: f,
+    color: f.def.glow,
+    life: 1.8,
+    size: sp.projSize || 1,
+    damage: dmg,
+  });
+  if (audio) audio.special();
 }
 
 function updateFighter(world, f, foe, input, audio) {
   f.stateFrame = Math.max(0, f.stateFrame - 1);
   if (f.flash > 0) f.flash -= 1;
 
-  // Face the foe whenever free to act.
   if (f.state === 'idle' || f.state === 'walk' || f.state === 'block') {
     f.facing = foe.x >= f.x ? 1 : -1;
   }
 
   if (f.state === 'hitstun' || f.state === 'blockstun') {
-    if (f.stateFrame <= 0) f.state = 'idle';
+    if (!f.onGround) {
+      f.vy += GRAVITY * STEP;
+      f.y += f.vy * STEP;
+      if (f.y >= 0) { f.y = 0; f.vy = 0; f.onGround = true; }
+    }
+    if (f.stateFrame <= 0 && f.onGround) f.state = 'idle';
     return;
   }
   if (f.state === 'ko') return;
@@ -151,29 +253,50 @@ function updateFighter(world, f, foe, input, audio) {
   if (f.state === 'attack') {
     f.moveFrame += 1;
     const move = f.move;
-    if (move.id === 'special' && f.def.specialKind === 'dashslash') {
-      if (f.moveFrame <= DASH_SLASH.dashFrames) f.vx = f.facing * DASH_SLASH.dashSpeed;
-      if (!f.moveHasHit && f.moveFrame >= move.startup && meleeHits(f, foe, DASH_SLASH.range)) {
+    const sp = f.def.special;
+    const isSpecialMove = move.id === 'special' || move.id === 'super';
+    if (isSpecialMove && sp.kind === 'dashslash') {
+      const dashFrames = 12;
+      if (f.moveFrame <= dashFrames) f.vx = f.facing * sp.dashSpeed;
+      const range = Math.round(sp.dashRange * (f.def.reachMul || 1));
+      if (!f.moveHasHit && f.moveFrame >= move.startup && meleeHits(f, foe, range)) {
         f.moveHasHit = true;
-        applyHit(world, f, foe, DASH_SLASH.damage, DASH_SLASH.hitstop, DASH_SLASH.push, DASH_SLASH.blockstun, DASH_SLASH.hitstun, audio, f.def.glow);
+        applyHit(world, f, foe, Math.max(1, Math.round(sp.dashDamage * move.powerK)), move.hitstop, move.push, move.blockstun, move.hitstun, audio, f.def.glow);
       }
-    } else if (moveIsActive(move, f.moveFrame) && !f.moveHasHit) {
-      if (move.id === 'special' && f.def.specialKind === 'fireball') {
-        if (!f.moveHasHit) {
-          f.moveHasHit = true;
-          world.projectiles.push({
-            x: f.x + f.facing * 44,
-            y: ARENA.floor + f.y - 92,
-            vx: f.facing * PROJECTILE.speed,
-            owner: f,
-            color: f.def.glow,
-            life: 1.6,
-          });
-          if (audio) audio.special();
-        }
-      } else if (meleeHits(f, foe, move.range)) {
+    } else if (isSpecialMove && sp.kind === 'uppercut') {
+      const range = Math.round(sp.meleeRange * (f.def.reachMul || 1));
+      if (moveIsActive(move, f.moveFrame) && !f.moveHasHit && meleeHits(f, foe, range)) {
         f.moveHasHit = true;
-        applyHit(world, f, foe, move.damage, move.hitstop, move.push, move.blockstun, move.hitstun, audio, f.def.glow);
+        applyHit(world, f, foe, Math.max(1, Math.round(sp.meleeDamage * move.powerK)), move.hitstop, move.push, move.blockstun, move.hitstun, audio, f.def.glow, 560);
+      }
+    } else if (isSpecialMove && (sp.kind === 'fireball' || sp.kind === 'wave' || sp.kind === 'multishot')) {
+      const count = sp.count || 1;
+      const interval = 5;
+      if (f.moveFrame >= move.startup && f.move.shotsFired < count
+        && f.moveFrame >= move.startup + f.move.shotsFired * interval) {
+        f.move.shotsFired += 1;
+        spawnProjectile(world, f, audio);
+      }
+      if (f.move.shotsFired >= count) f.moveHasHit = true;
+    } else if (moveIsActive(move, f.moveFrame) && !f.moveHasHit) {
+      if (meleeHits(f, foe, move.range)) {
+        f.moveHasHit = true;
+        applyHit(world, f, foe, move.damage, move.hitstop, move.push, move.blockstun, move.hitstun, audio, f.def.glow, move.launch || 0);
+      }
+    }
+    // Gravity still applies mid-air attack; landing ends the move.
+    if (!f.onGround) {
+      f.vy += GRAVITY * STEP;
+      f.y += f.vy * STEP;
+      f.x += f.vx * STEP;
+      if (f.y >= 0) {
+        f.y = 0;
+        f.vy = 0;
+        f.onGround = true;
+        f.state = 'idle';
+        f.move = null;
+        f.vx = 0;
+        return;
       }
     }
     if (f.moveFrame >= moveTotalFrames(move)) {
@@ -184,10 +307,12 @@ function updateFighter(world, f, foe, input, audio) {
     return;
   }
 
-  // Airborne: steer slightly, apply gravity, land on the floor.
+  // Airborne: steer slightly, throw air attacks, apply gravity, land.
   if (!f.onGround) {
-    if (input.left) f.vx = -WALK_SPEED * 0.7;
-    else if (input.right) f.vx = WALK_SPEED * 0.7;
+    if (input.jabPressed) { startAttack(f, 'airjab'); return; }
+    if (input.heavyPressed) { startAttack(f, 'airheavy'); return; }
+    if (input.left) f.vx = -WALK_SPEED * (f.def.speedMul || 1) * 0.7;
+    else if (input.right) f.vx = WALK_SPEED * (f.def.speedMul || 1) * 0.7;
     else f.vx = 0;
     f.vy += GRAVITY * STEP;
     f.y += f.vy * STEP;
@@ -201,9 +326,15 @@ function updateFighter(world, f, foe, input, audio) {
     return;
   }
 
-  // Free to act.
+  // Free to act on the ground. Down (block key) + attack is the low kit.
   f.blocking = Boolean(input.block) && f.onGround;
-  if (f.blocking) {
+  if (input.block && input.jabPressed) {
+    f.blocking = false;
+    startAttack(f, 'lowjab');
+  } else if (input.block && input.heavyPressed) {
+    f.blocking = false;
+    startAttack(f, 'sweep');
+  } else if (f.blocking) {
     f.state = 'block';
     f.vx = 0;
   } else if (input.jumpPressed && f.onGround) {
@@ -216,10 +347,11 @@ function updateFighter(world, f, foe, input, audio) {
   } else if (input.heavyPressed) {
     startAttack(f, 'heavy');
   } else if (input.specialPressed) {
-    startAttack(f, 'special');
+    if (f.meter >= MAX_METER) startAttack(f, 'super');
+    else startAttack(f, 'special');
   } else if (input.left || input.right) {
     const dir = input.left ? -1 : 1;
-    f.vx = dir * WALK_SPEED;
+    f.vx = dir * WALK_SPEED * (f.def.speedMul || 1);
     f.state = 'walk';
     f.walkCycle += 1;
   } else {
@@ -237,7 +369,7 @@ function updateProjectiles(world, audio) {
     const foe = proj.owner === world.p1 ? world.p2 : world.p1;
     if (foe.hp > 0 && projectileHits(proj, foe)) {
       proj.life = 0;
-      applyHit(world, proj.owner, foe, PROJECTILE.damage, PROJECTILE.hitstop, PROJECTILE.push, PROJECTILE.blockstun, PROJECTILE.hitstun, audio, proj.color);
+      applyHit(world, proj.owner, foe, proj.damage, 8, 260, 14, 22, audio, proj.color);
     }
   }
   world.projectiles = world.projectiles.filter((p) => p.life > 0 && p.x > 0 && p.x < ARENA.width);
@@ -254,8 +386,9 @@ function updateParticles(world) {
 }
 
 /**
- * Advance the match one 1/60s step. `input1`/`input2` are per-player snapshots
- * from input.js; `audio` may be null (screenshot scenes run silent).
+ * Advance the world one 1/60s step. On the title screen the inputs drive the
+ * select cursors and mode keys; in play they drive the fighters (main.js
+ * substitutes the AI or a standing dummy for player 2 where the mode says so).
  */
 export function stepWorld(world, input1, input2, audio) {
   world.time += STEP;
@@ -266,6 +399,15 @@ export function stepWorld(world, input1, input2, audio) {
   }
 
   if (world.screen === SCREEN_TITLE) {
+    if (input1.mode1) world.mode = MODE_VERSUS;
+    if (input1.mode2) world.mode = MODE_LADDER;
+    if (input1.mode3) world.mode = MODE_TRAINING;
+    if (input1.leftPressed) world.sel1 = (world.sel1 + ROSTER.length - 1) % ROSTER.length;
+    if (input1.rightPressed) world.sel1 = (world.sel1 + 1) % ROSTER.length;
+    if (world.mode !== MODE_LADDER) {
+      if (input2.leftPressed) world.sel2 = (world.sel2 + ROSTER.length - 1) % ROSTER.length;
+      if (input2.rightPressed) world.sel2 = (world.sel2 + 1) % ROSTER.length;
+    }
     if (input1.jabPressed || input1.jumpPressed || input2.jabPressed || input2.jumpPressed) {
       startMatch(world, audio);
     }
@@ -279,7 +421,11 @@ export function stepWorld(world, input1, input2, audio) {
       if (world.matchWinner) {
         world.screen = SCREEN_MATCH_END;
         world.banner = `${world.matchWinner.def.name} WINS`;
-        world.bannerSub = 'Press any attack key to fight again';
+        world.bannerSub = world.mode === MODE_LADDER
+          ? world.matchWinner === world.p1
+            ? world.ladderRung + 1 >= LADDER_SIZE ? 'Champion! Press any attack key' : 'Press any attack key for the next rung'
+            : 'The ladder ends here — press any attack key'
+          : 'Press any attack key to fight again';
         world.endT = MATCH_END_SECONDS;
       } else {
         world.round += 1;
@@ -293,7 +439,13 @@ export function stepWorld(world, input1, input2, audio) {
     world.endT -= STEP;
     updateParticles(world);
     if ((input1.jabPressed || input2.jabPressed) && world.endT < MATCH_END_SECONDS - 0.5) {
-      world.screen = SCREEN_TITLE;
+      if (world.mode === MODE_LADDER && world.matchWinner === world.p1
+        && world.ladderRung + 1 < LADDER_SIZE) {
+        nextLadderRung(world, audio);
+      } else {
+        if (world.mode === MODE_LADDER && world.matchWinner === world.p1) world.ladderChampion = true;
+        world.screen = SCREEN_TITLE;
+      }
     }
     return;
   }
@@ -309,23 +461,28 @@ export function stepWorld(world, input1, input2, audio) {
     return;
   }
   world.banner = '';
-  world.timer -= STEP;
-  if (world.timer <= 0) {
-    world.timer = 0;
-    const winner = world.p1.hp === world.p2.hp ? null : world.p1.hp > world.p2.hp ? world.p1 : world.p2;
-    if (winner) endRound(world, winner, 'TIME UP', audio);
-    else {
-      world.screen = SCREEN_ROUND_END;
-      world.endT = ROUND_END_SECONDS;
-      world.banner = 'DRAW';
-      world.bannerSub = 'No one takes the round';
+  if (world.combo.t > 0) {
+    world.combo.t -= 1;
+    if (world.combo.t <= 0) world.combo = { count: 0, t: 0, by: null };
+  }
+  if (world.mode !== MODE_TRAINING) {
+    world.timer -= STEP;
+    if (world.timer <= 0) {
+      world.timer = 0;
+      const winner = world.p1.hp === world.p2.hp ? null : world.p1.hp > world.p2.hp ? world.p1 : world.p2;
+      if (winner) endRound(world, winner, 'TIME UP', audio);
+      else {
+        world.screen = SCREEN_ROUND_END;
+        world.endT = ROUND_END_SECONDS;
+        world.banner = 'DRAW';
+        world.bannerSub = 'No one takes the round';
+      }
+      return;
     }
-    return;
   }
 
   updateFighter(world, world.p1, world.p2, input1, audio);
   updateFighter(world, world.p2, world.p1, input2, audio);
-  // Fighters cannot cross through each other; keep them in the arena.
   resolvePositions(world.p1, world.p2);
   updateProjectiles(world, audio);
   updateParticles(world);

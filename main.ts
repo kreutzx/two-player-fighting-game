@@ -1,4 +1,4 @@
-// Ember Clash — a two-player fighting game entry for make.fun (Node 22, standard
+// Ember Clash Arena — a two-player fighting game entry for make.fun (Node 22, standard
 // library only). The game is plain static files under game/ (game/index.html and
 // its ES modules, no library and no network request). This program copies game/
 // and screenshots/ from beside this file to /output and writes /output/dossier.json,

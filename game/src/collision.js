@@ -31,9 +31,10 @@ export function meleeHits(attacker, defender, range) {
   return boxesOverlap(attackBox(attacker, range), bodyBox(defender));
 }
 
-/** True when a projectile box overlaps the defender's body box. */
+/** True when a projectile box (scaled by its size) overlaps the defender's body box. */
 export function projectileHits(proj, defender) {
-  const box = [proj.x - 17, proj.y - 11, proj.x + 17, proj.y + 11];
+  const s = proj.size || 1;
+  const box = [proj.x - 17 * s, proj.y - 11 * s, proj.x + 17 * s, proj.y + 11 * s];
   return boxesOverlap(box, bodyBox(defender));
 }
 

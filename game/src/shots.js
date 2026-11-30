@@ -1,12 +1,12 @@
-// Ember Clash — the screenshot scenes behind ?shot=cover|title|special|ko.
-// Each scene plays the real rules forward from a fresh world with a deterministic
-// autopilot (walk into range, then trade jabs and heavies), so every frame is
-// what a short real game looks like and the same seed always gives the same frame.
-import { SCREEN_MATCH_END, SCREEN_PLAY, SCREEN_ROUND_END, SCREEN_TITLE } from './config.js';
+// Ember Clash Arena — the screenshot scenes behind
+// ?shot=select|cover|training|ko|special. Each scene plays the real rules
+// forward from a fresh world with a deterministic autopilot, so every frame
+// is what a short real game looks like and the same seed always gives the
+// same frame.
+import { SCREEN_MATCH_END, SCREEN_PLAY, SCREEN_TITLE, MODE_LADDER, MODE_TRAINING, MODE_VERSUS } from './config.js';
 import { createWorld, startMatch, stepWorld } from './world.js';
 import { blankInput } from './input.js';
 
-const STEP = 1 / 60;
 const MAX_FRAMES = 60 * 120;
 
 /**
@@ -50,19 +50,24 @@ function runUntil(world, stop, plan1, plan2) {
 }
 
 /**
- * Set `world` to the named scene and return the screen to draw over it.
- * cover: mid-fight, a hit landing with its spark frozen in hit-stop.
- * title: the title screen. special: Pyra's fireball mid-flight, Volt blocking.
- * ko: the match-end screen after Pyra takes the deciding round.
+ * Set `world` to the named scene.
+ * select: the roster grid with both cursors placed. cover: a ladder fight, a
+ * hit landing with its spark frozen in hit-stop. training: the training room —
+ * hitboxes on, Onyx's Tombstone Upper launching Pyra. ko: the match-end
+ * screen after Pyra takes the deciding round. special: Kestrel's Triple Gale
+ * mid-flight (kept for ad-hoc captures).
  */
 export function stageShot(name, world) {
-  if (name === 'title') {
+  if (name === 'select') {
+    world.mode = MODE_VERSUS;
+    world.sel1 = 2; // Bruma under the gold cursor
+    world.sel2 = 5; // Mira under the cyan cursor
     return { screen: SCREEN_TITLE };
   }
   if (name === 'ko') {
     world.p1.roundsWon = 1;
-    world.p2.hp = 6;
     startMatchKeepRounds(world);
+    world.p2.hp = 6;
     runUntil(
       world,
       (w) => w.screen === SCREEN_MATCH_END,
@@ -71,21 +76,37 @@ export function stageShot(name, world) {
     );
     return { screen: SCREEN_MATCH_END };
   }
-  if (name === 'special') {
+  if (name === 'training') {
+    world.mode = MODE_TRAINING;
+    world.sel1 = 4; // Onyx
+    world.sel2 = 0; // Pyra dummy
     startMatch(world, null);
     world.p1.meter = 100;
-    // Pyra closes to mid-range and looses the Ember Bolt; Volt holds his ground
-    // in block. Freeze the frame with the fireball halfway across the arena.
     runUntil(
       world,
-      (w) => w.projectiles.length > 0 && w.projectiles[0].x > 560,
-      { jabAt: 20, heavyAt: 60, specialAt: 130, holdGap: 210 },
+      (w) => w.p2.y < -28,
+      { jabAt: 25, heavyAt: 70, specialAt: 150, holdGap: 105 },
+      { stand: true },
+    );
+    return { screen: SCREEN_PLAY };
+  }
+  if (name === 'special') {
+    world.sel1 = 3; // Kestrel
+    world.sel2 = 1; // Volt
+    startMatch(world, null);
+    world.p1.meter = 100;
+    runUntil(
+      world,
+      (w) => w.projectiles.length >= 2 && w.projectiles[0].x > 480,
+      { jabAt: 20, heavyAt: 60, specialAt: 130, holdGap: 260 },
       { stand: true, block: true },
     );
     return { screen: SCREEN_PLAY };
   }
-  // cover: stop the instant a hit lands, while hit-stop freezes the spark, then
-  // let the sparks spread for a few frames so the impact reads at a glance.
+  // cover: a ladder bout (Pyra vs the first rung), stopped the instant a hit
+  // lands, while hit-stop freezes the spark; then a few frames for the burst.
+  world.mode = MODE_LADDER;
+  world.sel1 = 0;
   startMatch(world, null);
   runUntil(
     world,
@@ -99,14 +120,10 @@ export function stageShot(name, world) {
 
 /** Start a round without clearing the rounds already won (the ko scene). */
 function startMatchKeepRounds(world) {
-  world.round = 2;
-  world.matchWinner = null;
-  // Reuse startMatch's round setup through a fresh match, then restore the score.
   const p1Won = world.p1.roundsWon;
   const p2Won = world.p2.roundsWon;
   startMatch(world, null);
   world.p1.roundsWon = p1Won;
   world.p2.roundsWon = p2Won;
   world.round = 2;
-  world.p2.hp = 6;
 }
